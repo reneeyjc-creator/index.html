@@ -14,7 +14,9 @@ const PHOTOS = 'junho-photos';
    縮圖瞬間塞滿，原圖一張都留不住。分開放，兩者的存取模式本來就不同：
    縮圖小而多、幾乎每次瀏覽都會用到；原圖大而少、只有點開燈箱才需要。 */
 const THUMBS = 'junho-thumbs';
-const KEEP   = [SHELL, ASSETS, PHOTOS, THUMBS];
+/* v2026.12.18：公開快照（訪客的資料來源）。獨立快取，不受照片上限淘汰，也不隨改版清掉。 */
+const DATA   = 'junho-data';
+const KEEP   = [SHELL, ASSETS, PHOTOS, THUMBS, DATA];
 
 /* 照片快取上限。跨網域圖片多半是 opaque response，瀏覽器計算配額時會把它們
    墊到遠大於實際大小（Chrome 是每筆數 MB 起跳）。不設上限的話，累積到撞上
@@ -91,6 +93,26 @@ self.addEventListener('fetch', function(e){
         return res;
       }).catch(function(){
         return caches.match('/', {cacheName: SHELL}).then(function(hit){
+          return hit || Response.error();
+        });
+      })
+    );
+    return;
+  }
+
+  /* v2026.12.18：公開快照 public/records.json.gz。
+     它也在 firebasestorage 網域，但絕對不能走下面照片用的 stale-while-revalidate：
+     那會先回快取裡的舊快照，訪客永遠慢一版，而且 meta/snapshot 通知「有新版」時
+     頁面重抓拿到的還是舊檔，即時更新就失效了。
+     改成 network-first：有網路一律拿最新的，離線才退回最後一份（離線也看得到資料）。 */
+  if(host.indexOf('firebasestorage') > -1 &&
+     url.pathname.toLowerCase().indexOf('public%2frecords.json') > -1){
+    e.respondWith(
+      fetch(req).then(function(res){
+        putSafe(DATA, req, res);
+        return res;
+      }).catch(function(){
+        return caches.match(req, {cacheName: DATA}).then(function(hit){
           return hit || Response.error();
         });
       })

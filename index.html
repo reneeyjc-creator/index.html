@@ -2402,10 +2402,10 @@ body[data-theme="light"] .bp-row textarea::placeholder,body[data-theme="light"] 
     </div>
     <div class="settings-item">
       <div>
-        <div class="settings-item-label">雲端同步</div>
-        <div class="settings-item-val">Firebase 即時同步</div>
+        <div class="settings-item-label">公開快照</div>
+        <div class="settings-item-val" id="settings-snap-val">編輯後自動發布</div>
       </div>
-      <span style="font-size:18px">☁</span>
+      <button class="settings-item-btn" onclick="publishSnapshot()">立即發布</button>
     </div>
     <div class="settings-item">
       <div>
@@ -2431,7 +2431,7 @@ body[data-theme="light"] .bp-row textarea::placeholder,body[data-theme="light"] 
     <div class="settings-item">
       <div>
         <div class="settings-item-label">版本</div>
-        <div class="settings-item-val">v2026.09.16-I</div>
+        <div class="settings-item-val">v2026.12.18-C</div>
       </div>
       <span style="font-size:14px;opacity:.5">🌻</span>
     </div>
@@ -2620,7 +2620,7 @@ const db = firebase.firestore();
 try{ db.enablePersistence({synchronizeTabs:true}).catch(function(){}); }catch(e){}
 firebase.auth().onAuthStateChanged(function(u){
   if(!u || u.isAnonymous) return;
-  if(u.uid===OWNER_UID){ if(typeof applyUnlockedUI==='function' && !isUnlocked) applyUnlockedUI(); }
+  if(u.uid===OWNER_UID){ startLive(); if(typeof applyUnlockedUI==='function' && !isUnlocked) applyUnlockedUI(); }
   else { if(typeof applyViewerUI==='function' && !viewerMode) applyViewerUI(); }
 });
 const colRef = db.collection('records');
@@ -2720,6 +2720,7 @@ function applyViewerUI(){
   if(typeof updateSettingsUI==='function') updateSettingsUI();
 }
 function applyUnlockedUI(){
+  startLive();
   viewerMode = false;
   isUnlocked = true;
   document.body.classList.remove('locked');
@@ -2934,9 +2935,89 @@ function init(){
   document.getElementById('f-date').value=toISO(now);
   renderCalendar();
   showStatus('連線中…',true);
-  colRef.orderBy('createdAt','desc').onSnapshot(function(snap){
-    records=snap.docs.map(function(d){ return Object.assign({},d.data(),{_fid:d.id}); });
-    window.__dataReady=true;
+  loadSnapshot().then(function(o){
+    if(_liveUnsub) return;               // 管理員的即時資料已經先到了，就不用快照
+    _snapHash=o.hash||null;
+    console.info('[snapshot] 已從公開快照載入', o.records.length, '筆（未讀 Firestore）');
+    applyRecords(o.records);
+    showStatus('已同步 ✓',true);
+    watchSnapshot();
+  }).catch(function(e){
+    console.warn('[snapshot] 讀不到公開快照，改用 Firestore 即時讀取', e);
+    startLive();
+  });
+}
+
+/* v2026.12.18-A：Firestore 讀取費。
+   原本每位訪客一進站就 onSnapshot 整個 records 集合，一筆算一次讀取，
+   5,400 多筆 × 每次造訪，12 月起每天固定被收 NT$2–3。
+   現在改成：
+   - 訪客：只下載 Storage 上的一份公開快照 public/records.json.gz（gzip 過的 JSON），
+     完全不讀 Firestore。快照設 no-cache，瀏覽器每次會用 ETag 問一下有沒有變，沒變就 304。
+   - 管理員（OWNER_UID 登入）：照舊 Firestore 即時監聽；收到「伺服器確認過」的資料
+     （不是本機快取、沒有待寫入）就比對雜湊，有變才在 4 秒後重新發布快照。
+     本機快取的資料可能是舊的，所以絕不用 fromCache 的結果發布（見 2026-10-13 重複紀錄事件）。
+   - 快照讀不到（還沒發布過、瀏覽器不支援 DecompressionStream、網路錯誤）→ 退回原本的即時讀取，
+     網站不會因此壞掉。
+   v2026.12.18-B：訪客也能即時更新。發布快照後另外寫一份很小的 meta/snapshot
+   （只有 hash／publishedAt／count），訪客監聽這「一筆」文件，hash 變了才重新抓快照。
+   每位訪客進站只多 1 次讀取，每次發布再各 1 次，跟原本的 5,400 次比可以忽略。 */
+var SNAP_PATH='public/records.json.gz';
+var SNAP_URL='https://firebasestorage.googleapis.com/v0/b/'+firebaseConfig.storageBucket+'/o/'+encodeURIComponent(SNAP_PATH)+'?alt=media';
+var _liveUnsub=null, _liveFirst=true, _lastServerSnap=null, _snapHash=null, _pubTimer=null, _pubBusy=false, _pubForce=false;
+
+function isOwnerAuthed(){
+  try{ var u=firebase.auth().currentUser; return !!(u && u.uid===OWNER_UID); }catch(e){ return false; }
+}
+function snapHashOf(str){
+  // FNV-1a 32-bit，只用來判斷內容有沒有變
+  var h=0x811c9dc5;
+  for(var i=0;i<str.length;i++){ h^=str.charCodeAt(i); h=Math.imul(h,0x01000193); }
+  return ('0000000'+(h>>>0).toString(16)).slice(-8)+'-'+str.length;
+}
+var _snapWatchUnsub=null, _snapReloading=false, _snapPendingHash=null;
+function watchSnapshot(){
+  if(_snapWatchUnsub) return;
+  try{
+    _snapWatchUnsub=db.collection('meta').doc('snapshot').onSnapshot(function(d){
+      if(_liveUnsub) return;                       // 已經在 Firestore 即時模式，不需要
+      var h=d.exists ? (d.data().hash||null) : null;
+      if(!h || h===_snapHash) return;
+      if(_snapReloading){ _snapPendingHash=h; return; }
+      reloadSnapshot();
+    }, function(err){ console.warn('[snapshot] 監聽 meta/snapshot 失敗', err); });
+  }catch(e){ console.warn('[snapshot] watch error', e); }
+}
+function reloadSnapshot(){
+  _snapReloading=true; _snapPendingHash=null;
+  loadSnapshot().then(function(o){
+    _snapReloading=false;
+    if(_liveUnsub) return;
+    if(o.hash && o.hash!==_snapHash){
+      _snapHash=o.hash;
+      applyRecords(o.records);
+      showStatus('已更新 ✓',true);
+    }
+    if(_snapPendingHash && _snapPendingHash!==_snapHash) reloadSnapshot();
+  }).catch(function(e){
+    _snapReloading=false;
+    console.warn('[snapshot] 重新載入失敗', e);
+  });
+}
+function loadSnapshot(){
+  if(typeof DecompressionStream==='undefined' || !window.fetch) return Promise.reject(new Error('不支援 DecompressionStream'));
+  return fetch(SNAP_URL,{cache:'no-cache'}).then(function(res){
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    return new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).text();
+  }).then(function(txt){
+    var o=JSON.parse(txt);
+    if(!o || !Array.isArray(o.records)) throw new Error('快照格式不對');
+    return o;
+  });
+}
+function applyRecords(all){
+  records=all;
+  window.__dataReady=true;
     /* v2026.08.23-E：跨平台同步發布的重複。
        post잊(IG) 與 잊官推(X) 常把同一份內容同時發到兩邊，內文與張數都相同。
        X 版標記 dupOf=<IG 紀錄的 _fid> 之後在這裡濾掉 —— 資料留著（可反悔、
@@ -2949,9 +3030,67 @@ function init(){
     renderAll();
     renderDaySo();
     if(window.updateMarqueeAuto) window.updateMarqueeAuto();
-    showStatus('已同步 ✓',true);
+}
+
+function startLive(){
+  if(_liveUnsub) return;
+  _liveUnsub=colRef.orderBy('createdAt','desc').onSnapshot({includeMetadataChanges:true}, function(snap){
+    // 只有資料真的變了才重畫（純 metadata 變化不重畫，避免幾千筆重繪）
+    if(_liveFirst || snap.docChanges().length){
+      _liveFirst=false;
+      applyRecords(snap.docs.map(function(d){ return Object.assign({},d.data(),{_fid:d.id}); }));
+      showStatus('已同步 ✓',true);
+    }
+    if(!snap.metadata.fromCache && !snap.metadata.hasPendingWrites){
+      _lastServerSnap=snap;
+      schedulePublish();
+    }
   }, function(err){ showStatus('連線失敗，請重新整理',false); console.error(err); });
 }
+
+function setSnapUI(t){ var el=document.getElementById('settings-snap-val'); if(el) el.textContent=t; }
+function schedulePublish(){
+  if(!isOwnerAuthed() || !_lastServerSnap) return;
+  clearTimeout(_pubTimer);
+  _pubTimer=setTimeout(runPublish, _pubForce?0:4000);
+}
+function runPublish(){
+  if(!isOwnerAuthed() || !_lastServerSnap) return;
+  if(_pubBusy){ _pubTimer=setTimeout(runPublish,2000); return; }
+  var snap=_lastServerSnap;
+  var arr=snap.docs.map(function(d){ return Object.assign({},d.data(),{_fid:d.id}); });
+  var recStr=JSON.stringify(arr);
+  var hash=snapHashOf(recStr);
+  var force=_pubForce; _pubForce=false;
+  if(hash===_snapHash && !force) return;
+  if(typeof CompressionStream==='undefined'){ setSnapUI('此瀏覽器無法發布'); showStatus('快照發布失敗：瀏覽器不支援壓縮',false); return; }
+  _pubBusy=true; setSnapUI('發布中…');
+  var body='{"v":1,"publishedAt":'+Date.now()+',"hash":"'+hash+'","count":'+arr.length+',"records":'+recStr+'}';
+  var gz=new Blob([body]).stream().pipeThrough(new CompressionStream('gzip'));
+  new Response(gz).blob().then(function(blob){
+    return firebase.storage().ref(SNAP_PATH).put(blob,{contentType:'application/octet-stream',cacheControl:'no-cache'}).then(function(){
+      // 快照檔先上傳完成，才通知訪客去抓
+      return db.collection('meta').doc('snapshot').set({hash:hash,publishedAt:Date.now(),count:arr.length}).then(function(){ return blob.size; });
+    });
+  }).then(function(size){
+    _snapHash=hash; _pubBusy=false;
+    var t=new Date(); var hm=String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0');
+    setSnapUI('已發布 '+hm+'・'+arr.length+' 筆・'+Math.round(size/1024)+' KB');
+    console.log('[snapshot] 已發布', arr.length, '筆', Math.round(size/1024)+' KB', hash);
+    if(force) showStatus('快照已發布 ✓',true);
+  }).catch(function(e){
+    _pubBusy=false;
+    setSnapUI('發布失敗（'+((e&&e.code)||'error')+'）');
+    showStatus('快照發布失敗，訪客會看到舊資料',false);
+    console.error('[snapshot] 發布失敗', e);
+  });
+}
+function publishSnapshot(){
+  if(!isOwnerAuthed()){ showStatus('請先解鎖編輯',false); return; }
+  _pubForce=true;
+  if(_lastServerSnap) schedulePublish(); else { setSnapUI('等待伺服器資料…'); startLive(); }
+}
+window.publishSnapshot=publishSnapshot;
 
 function saveData(record, fid){
   try{
